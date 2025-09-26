@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Earning Website V2</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Monetag SDK -->
+    <script src='//libtl.com/sdk.js' data-zone='9934836' data-sdk='show_9934836'></script>
+    <!-- Telegram WebApp SDK for Mini Apps -->
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, query, where, addDoc, getDocs, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // IMPORTANT: These variables are automatically set when hosting on Vercel.
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        let app, db, auth, userId;
+        let isListenersSetup = false;
+
+        if (firebaseConfig) {
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            
+            // Initial authentication logic
+            if (initialAuthToken) {
+                signInWithCustomToken(auth, initialAuthToken).catch(error => {
+                    console.error("Custom token sign-in failed: ", error);
+                    signInAnonymously(auth);
+                });
+            } else {
+                signInAnonymously(auth);
+            }
+        } else {
+            console.error("Firebase config is missing. Please provide it.");
+        }
+
+        let lastAdTime = null;
+        let adsWatchedToday = 0;
+        let adLimit = 5; // Daily ad viewing limit
+        let adInterval = 5 * 60 * 1000; // Interval between ads (5 minutes)
+        let dailyResetTime = 12 * 60 * 60 * 1000; // Reset ads watched every 12 hours
+        let withdrawLimit = 1000;
+        let referLimit = 10;
+        const DAILY_BONUS_AMOUNT = 50;
+        const TELEGRAM_BOT_USERNAME = 'Cashark_bot';
+
+        // Modal functions
+        function showModal(title, message) {
+            document.getElementById('modal-title').innerText = title;
+            document.getElementById('modal-message').innerText = message;
+            document.getElementById('modal').classList.remove('hidden');
+        }
+        
+        function hideModal() {
+            document.getElementById('modal').classList.add('hidden');
+        }
+
+        // Authentication State Listener
+        onAuthStateChanged(auth, async (user) => {
+            let userIdentifier = user ? user.uid : null;
+            // Check if it's a Telegram Mini App and get Telegram user ID
+            if (typeof Telegram !== 'undefined' && Telegram.WebApp.initDataUnsafe.user) {
+                userIdentifier = Telegram.WebApp.initDataUnsafe.user.id;
+                console.log("Telegram User ID:", userIdentifier);
+            }
+            if (userIdentifier && !isListenersSetup) {
+                userId = userIdentifier;
+                isListenersSetup = true; // Prevents re-running this block
+                await setupFirestoreListeners(userId);
+                showPage('home');
+            }
+        });
+
+        async function setupFirestoreListeners(uid) {
+            if (!uid) {
+                console.error("User ID is not defined for Firestore listeners.");
+                return;
+            }
+            try {
+                const userDocRef = doc(db, `/artifacts/${appId}/users/${uid}/userData/profile`);
+                const userDoc = await getDoc(userDocRef);
+                
+                // Get URL parameters to check for a referrer
+                const urlParams = new URLSearchParams(window.location.search);
+                const referrerId = urlParams.get('start');
+
+                if (!userDoc.exists()) {
+                    const profileData = {
+                        balance: 0,
+                        lastAdTimestamp: 0,
+                        adsWatchedToday: 0,
+                        lastDailyReset: Date.now(),
+                        lastDailyBonus: 0,
+                        referredBy: referrerId || null,
+                    };
+                    await setDoc(userDocRef, profileData);
+                    console.log("New user profile created.");
+                    
+                    // If a referrer ID exists and it's not the current user's ID, update their referral count
+                    if (referrerId && referrerId !== uid) {
+                        const referralEventsRef = collection(db, `/artifacts/${appId}/public/data/referralEvents`);
+                        await addDoc(referralEventsRef, {
+                            referrerId: referrerId,
+                            referredId: uid,
+                            timestamp: Date.now()
+                        });
+                        console.log("Referral event logged to public collection.");
+                    }
+
+                } else {
+                    const data = userDoc.data();
+                    const now = Date.now();
+                    if (now - data.lastDailyReset > dailyResetTime) {
+                         data.adsWatchedToday = 0;
+                         data.lastDailyReset = now;
+                         await setDoc(userDocRef, data);
+                    }
+                }
+
+                // Listen for real-time updates to the profile
+                onSnapshot(userDocRef, (docSnapshot) => {
+                    if (docSnapshot.exists()) {
+                        const data = docSnapshot.data();
+                        document.getElementById('user-id').innerText = data.userId || uid;
+                        document.getElementById('user-balance').innerText = `Current Balance: ${data.balance || 0} BDT`;
+                        adsWatchedToday = data.adsWatchedToday || 0;
+                        lastAdTime = data.lastAdTimestamp || 0;
+                        updateEarningPage();
+                        updateDailyBonusButton(data.lastDailyBonus);
+                    }
+                });
+
+                // Listen for real-time updates to referral count from the public collection
+                const referralQuery = query(collection(db, `/artifacts/${appId}/public/data/referralEvents`), where('referrerId', '==', uid));
+                onSnapshot(referralQuery, (querySnapshot) => {
+                    const referralCount = querySnapshot.size;
+                    document.getElementById('refer-count').innerText = referralCount;
+                });
+
+                // Listen for real-time updates to withdrawals
+                const withdrawalQuery = query(collection(db, `/artifacts/${appId}/public/data/withdrawals`), where('userId', '==', uid));
+                onSnapshot(withdrawalQuery, (querySnapshot) => {
+                    const withdrawalHistory = [];
+                    querySnapshot.forEach((doc) => {
+                        withdrawalHistory.push(doc.data());
+                    });
+                    renderWithdrawalHistory(withdrawalHistory);
+                });
+
+            } catch (error) {
+                console.error("Error setting up listeners: ", error);
+            }
+        }
+
+        function updateEarningPage() {
+            const earnButton = document.getElementById('earn-button');
+            const timerText = document.getElementById('timer');
+            const adStatusText = document.getElementById('ad-status');
+            const now = Date.now();
+            
+            if (adsWatchedToday >= adLimit) {
+                earnButton.disabled = true;
+                earnButton.innerText = 'Daily Limit Reached';
+                adStatusText.innerText = 'You can watch a new set of 5 ads after 12 hours.';
+                timerText.innerText = '';
+            } else {
+                const timeElapsed = now - lastAdTime;
+                if (timeElapsed < adInterval) {
+                    const timeLeft = Math.floor((adInterval - timeElapsed) / 1000);
+                    earnButton.disabled = true;
+                    earnButton.innerText = `... Please wait ${timeLeft}s`;
+                    adStatusText.innerText = `Wait ${Math.floor(timeLeft / 60)} minutes and ${timeLeft % 60} seconds for the next ad.`;
+                    
+                    setTimeout(updateEarningPage, 1000);
+                } else {
+                    earnButton.disabled = false;
+                    earnButton.innerText = 'Watch Ad';
+                    adStatusText.innerText = `You have watched ${adsWatchedToday}/${adLimit} ads today.`;
+                    timerText.innerText = '';
+                }
+            }
+        }
+
+        async function watchAd() {
+            if (!userId) {
+                showModal('Error', 'Please log in.');
+                return;
+            }
+            const now = Date.now();
+            if (adsWatchedToday >= adLimit) {
+                showModal('Limit Reached', 'Your ad viewing limit for today is over.');
+                return;
+            }
+            if (now - lastAdTime < adInterval) {
+                showModal('Please Wait', 'You have to wait 5 minutes before watching the next ad.');
+                return;
+            }
+            
+            document.getElementById('earn-button').disabled = true;
+            document.getElementById('earn-button').innerText = 'Loading Ad...';
+            
+            try {
+                // This code calls the ad and handles the reward based on success or failure.
+                show_9934836('pop').then(async () => {
+                    // This code runs only if the user watched the ad successfully.
+                    const userDocRef = doc(db, `/artifacts/${appId}/users/${userId}/userData/profile`);
+                    const userDoc = await getDoc(userDocRef);
+                    const data = userDoc.data();
+                    
+                    const newBalance = (data.balance || 0) + 20;
+                    const newAdsWatched = (data.adsWatchedToday || 0) + 1;
+                    
+                    await updateDoc(userDocRef, {
+                        balance: newBalance,
+                        adsWatchedToday: newAdsWatched,
+                        lastAdTimestamp: Date.now()
+                    });
+                    showModal('Success', '20 BDT has been added to your account for watching the ad!');
+                    updateEarningPage();
+                }).catch(e => {
+                    // This code runs if there was an error with the ad.
+                    console.error("Ad failed to play: ", e);
+                    showModal('Ad Error', 'The ad failed to play. Please try again.');
+                    updateEarningPage(); // Re-enable the button
+                });
+            } catch (error) {
+                console.error("Error during ad function call: ", error);
+                showModal('Ad Error', 'There was an issue with the ad. Please try again.');
+                updateEarningPage();
+            }
+        }
+
+        // New Feature: Daily Bonus
+        function updateDailyBonusButton(lastBonusTimestamp) {
+            const dailyBonusBtn = document.getElementById('daily-bonus-btn');
+            const now = Date.now();
+            const timeSinceLastBonus = now - lastBonusTimestamp;
+            const twentyFourHours = 24 * 60 * 60 * 1000;
+
+            if (timeSinceLastBonus < twentyFourHours) {
+                dailyBonusBtn.disabled = true;
+                const timeLeft = Math.floor((twentyFourHours - timeSinceLastBonus) / 1000);
+                dailyBonusBtn.innerText = `Next bonus in ${Math.floor(timeLeft / 3600)}h ${Math.floor((timeLeft % 3600) / 60)}m ${timeLeft % 60}s`;
+            } else {
+                dailyBonusBtn.disabled = false;
+                dailyBonusBtn.innerText = 'Claim Daily Bonus';
+            }
+        }
+        
+        async function claimDailyBonus() {
+            if (!userId) {
+                showModal('Error', 'Please log in.');
+                return;
+            }
+            try {
+                const userDocRef = doc(db, `/artifacts/${appId}/users/${userId}/userData/profile`);
+                const userDoc = await getDoc(userDocRef);
+                const data = userDoc.data();
+                
+                const now = Date.now();
+                const lastBonusTimestamp = data.lastDailyBonus || 0;
+                const twentyFourHours = 24 * 60 * 60 * 1000;
+                
+                if (now - lastBonusTimestamp < twentyFourHours) {
+                    showModal('Please Wait', 'You have already claimed today\'s bonus. Try again in 24 hours.');
+                    return;
+                }
+                
+                await updateDoc(userDocRef, {
+                    balance: (data.balance || 0) + DAILY_BONUS_AMOUNT,
+                    lastDailyBonus: now,
+                });
+                showModal('Success', `${DAILY_BONUS_AMOUNT} BDT has been added to your account!`);
+            } catch (error) {
+                console.error("Error claiming daily bonus: ", error);
+                showModal('Error', 'There was a problem claiming the daily bonus.');
+            }
+        }
+
+        // New Feature: Task Submission (Example)
+        async function completeTask(taskId, reward) {
+            if (!userId) {
+                showModal('Error', 'Please log in.');
+                return;
+            }
+            try {
+                const userDocRef = doc(db, `/artifacts/${appId}/users/${userId}/userData/profile`);
+                const userDoc = await getDoc(userDocRef);
+                const data = userDoc.data();
+                
+                const tasksCompletedRef = collection(db, `/artifacts/${appId}/users/${userId}/userData/completedTasks`);
+                const taskQuery = query(tasksCompletedRef, where('taskId', '==', taskId));
+                const querySnapshot = await getDocs(taskQuery);
+                
+                if (!querySnapshot.empty) {
+                    showModal('Already Completed', 'You have already completed this task.');
+                    return;
+                }
+
+                await addDoc(tasksCompletedRef, { taskId: taskId, completedAt: Date.now() });
+                await updateDoc(userDocRef, { balance: (data.balance || 0) + reward });
+                showModal('Success', `${reward} BDT has been added to your account!`);
+                
+                // Hide the task button
+                document.getElementById(`task-${taskId}`).disabled = true;
+                document.getElementById(`task-${taskId}`).innerText = 'Completed';
+            } catch (error) {
+                console.error("Error completing task: ", error);
+                showModal('Error', 'There was a problem completing the task.');
+            }
+        }
+
+        // New Feature: Withdrawal History
+        function renderWithdrawalHistory(history) {
+            const tableBody = document.getElementById('history-table-body');
+            tableBody.innerHTML = '';
+            if (history.length === 0) {
+                document.getElementById('no-history').classList.remove('hidden');
+                return;
+            }
+            document.getElementById('no-history').classList.add('hidden');
+            history.sort((a, b) => b.timestamp - a.timestamp); // Newest first
+
+            history.forEach(item => {
+                const row = document.createElement('tr');
+                row.className = 'border-b last:border-0';
+                const statusClass = item.status === 'pending' ? 'text-yellow-600' : 'text-green-600';
+
+                row.innerHTML = `
+                    <td class="py-2 px-4 text-center">${item.amount}</td>
+                    <td class="py-2 px-4 text-center">${item.method}</td>
+                    <td class="py-2 px-4 text-center"><span class="${statusClass}">${item.status === 'pending' ? 'Pending' : 'Completed'}</span></td>
+                `;
+                tableBody.appendChild(row);
+            });
+        }
+
+
+        async function submitWithdrawal() {
+            if (!userId) {
+                showModal('Error', 'Please log in.');
+                return;
+            }
+            const method = document.getElementById('withdrawal-method').value;
+            const account = document.getElementById('withdrawal-account').value.trim();
+            if (!method || !account) {
+                showModal('Please Fill Out the Form', 'Please fill out all the fields.');
+                return;
+            }
+            const userDocRef = doc(db, `/artifacts/${appId}/users/${userId}/userData/profile`);
+            const userDoc = await getDoc(userDocRef);
+            const data = userDoc.data();
+            if ((data.balance || 0) < withdrawLimit) {
+                showModal('Limit Exceeded', `Your current balance is ${data.balance || 0} BDT, which is below the withdrawal limit of (${withdrawLimit} BDT).`);
+                return;
+            }
+            
+            // Check referral count from the public collection
+            const referralQuery = query(collection(db, `/artifacts/${appId}/public/data/referralEvents`), where('referrerId', '==', userId));
+            const referralSnapshot = await getDocs(referralQuery);
+            const referralCount = referralSnapshot.size;
+
+            if (referralCount < referLimit) {
+                showModal('Referral Limit', `You need at least ${referLimit} referrals to withdraw.`);
+                return;
+            }
+            
+            try {
+                const withdrawalRef = collection(db, `/artifacts/${appId}/public/data/withdrawals`);
+                await addDoc(withdrawalRef, {
+                    userId: userId,
+                    method: method,
+                    account: account,
+                    amount: data.balance,
+                    status: 'pending',
+                    timestamp: Date.now()
+                });
+                await updateDoc(userDocRef, { balance: 0 });
+                showModal('Success', 'Your withdrawal request has been submitted successfully.');
+            } catch (error) {
+                console.error("Error submitting withdrawal: ", error);
+                showModal('Error', 'There was a problem submitting the withdrawal.');
+            }
+        }
+        
+        function getReferralLink() {
+            if (!userId) {
+                showModal('Error', 'Please log in to generate a referral link.');
+                return "Please log in";
+            }
+            return `https://t.me/${TELEGRAM_BOT_USERNAME}?start=${userId}`;
+        }
+
+        // Page navigation logic
+        function showPage(pageId) {
+            const pages = ['home', 'earning', 'refer', 'withdrawal'];
+            pages.forEach(p => {
+                document.getElementById(p + '-page').classList.add('hidden');
+            });
+            document.getElementById(pageId + '-page').classList.remove('hidden');
+            
+            if (pageId === 'refer') {
+                const referLink = getReferralLink();
+                document.getElementById('referral-link').value = referLink;
+            }
+        }
+        
+        function copyLink() {
+            const linkInput = document.getElementById('referral-link');
+            linkInput.select();
+            document.execCommand('copy');
+            showModal('Copy Successful', 'Referral link has been copied!');
+        }
+
+        // Run on page load
+        window.onload = function() {
+            document.getElementById('home-btn').addEventListener('click', () => showPage('home'));
+            document.getElementById('earning-btn').addEventListener('click', () => showPage('earning'));
+            document.getElementById('refer-btn').addEventListener('click', () => showPage('refer'));
+            document.getElementById('withdrawal-btn').addEventListener('click', () => showPage('withdrawal'));
+            document.getElementById('earn-button').addEventListener('click', watchAd);
+            document.getElementById('daily-bonus-btn').addEventListener('click', claimDailyBonus);
+            document.getElementById('submit-withdrawal-btn').addEventListener('click', submitWithdrawal);
+            document.getElementById('copy-btn').addEventListener('click', copyLink);
+            document.getElementById('close-modal').addEventListener('click', hideModal);
+            
+            // Task buttons
+            document.getElementById('task-1-btn').addEventListener('click', () => completeTask('task-1', 10)); // Example task with 10 BDT reward
+            document.getElementById('task-2-btn').addEventListener('click', () => completeTask('task-2', 15)); // Example task with 15 BDT reward
+            
+            showPage('home');
+        };
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            background-color: #f3f4f6;
+            color: #1f2937;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen flex flex-col items-center justify-center">
+
+<!-- Main App Container -->
+<div class="bg-white rounded-lg shadow-xl overflow-hidden w-full max-w-sm mx-4 sm:mx-auto mt-8 mb-24">
+
+    <!-- Pages Container -->
+    <div id="pages-container" class="p-6">
+        
+        <!-- Home Page -->
+        <div id="home-page" class="page hidden">
+            <h1 class="text-3xl font-bold text-center mb-6">Home</h1>
+            <div class="flex flex-col items-center space-y-4">
+                <div class="w-24 h-24 bg-gray-300 rounded-full flex items-center justify-center text-gray-500 font-bold text-xl">
+                    <img src="https://placehold.co/100x100/A0A0A0/FFFFFF?text=PROFILE+IMAGE" class="w-full h-full rounded-full" alt="Profile Image">
+                </div>
+                <h2 id="user-name" class="text-xl font-semibold">User</h2>
+                <p id="user-id" class="text-gray-500 text-sm break-all">ID: loading...</p>
+                <div id="user-balance" class="bg-blue-100 text-blue-800 font-medium px-4 py-2 rounded-full mt-4">
+                    Current Balance: 0 BDT
+                </div>
+                
+                <!-- New Daily Bonus Section -->
+                <div class="mt-8 pt-4 border-t border-gray-200 w-full text-center">
+                    <h3 class="text-xl font-semibold mb-2">Daily Bonus</h3>
+                    <button id="daily-bonus-btn" class="w-full bg-yellow-500 text-white font-bold py-3 px-6 rounded-full shadow-lg transition-transform transform hover:scale-105 disabled:bg-gray-400 disabled:shadow-none">
+                        Claim Daily Bonus
+                    </button>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Earning Page -->
+        <div id="earning-page" class="page hidden">
+            <h1 class="text-3xl font-bold text-center mb-6">Earning</h1>
+            <div class="flex flex-col items-center space-y-6">
+                <div id="ad-container" class="w-full bg-gray-200 h-40 rounded-lg flex items-center justify-center hidden">
+                    <span class="text-gray-500">Ad is loading...</span>
+                </div>
+                <div class="w-full text-center">
+                    <p id="ad-status" class="text-gray-600">You have watched 0/5 ads today.</p>
+                    <p id="timer" class="text-red-500 font-bold"></p>
+                </div>
+                <button id="earn-button" class="w-full bg-blue-600 text-white font-bold py-3 px-6 rounded-full shadow-lg transition-transform transform hover:scale-105 disabled:bg-gray-400 disabled:shadow-none">
+                    Watch Ad
+                </button>
+                
+                <!-- New Tasks Section -->
+                <div class="mt-8 pt-4 border-t border-gray-200 w-full">
+                    <h3 class="text-xl font-semibold text-center mb-4">Tasks</h3>
+                    <div class="space-y-4">
+                        <div class="bg-gray-100 p-4 rounded-lg flex justify-between items-center">
+                            <div>
+                                <h4 class="font-medium">Task 1: Join Our Telegram Channel</h4>
+                                <p class="text-sm text-gray-600">Reward: 10 BDT</p>
+                            </div>
+                            <button id="task-1-btn" class="bg-green-500 text-white py-2 px-4 rounded-full text-sm hover:bg-green-600">
+                                Complete
+                            </button>
+                        </div>
+                        <div class="bg-gray-100 p-4 rounded-lg flex justify-between items-center">
+                            <div>
+                                <h4 class="font-medium">Task 2: Like Our Facebook Page</h4>
+                                <p class="text-sm text-gray-600">Reward: 15 BDT</p>
+                            </div>
+                            <button id="task-2-btn" class="bg-green-500 text-white py-2 px-4 rounded-full text-sm hover:bg-green-600">
+                                Complete
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Refer Page -->
+        <div id="refer-page" class="page hidden">
+            <h1 class="text-3xl font-bold text-center mb-6">Refer</h1>
+            <div class="flex flex-col items-center space-y-4">
+                <p class="text-lg font-medium text-center">Refer your friends and earn money!</p>
+                <div class="w-full flex items-center space-x-2 bg-gray-100 rounded-lg p-2">
+                    <input type="text" id="referral-link" class="flex-grow bg-transparent text-gray-700 font-mono text-sm outline-none cursor-pointer" readonly>
+                    <button id="copy-btn" class="bg-blue-500 text-white p-2 rounded-md hover:bg-blue-600">
+                        Copy
+                    </button>
+                </div>
+                <p class="text-gray-600 font-medium text-center">Total Referrals: <span id="refer-count" class="text-blue-600 font-bold">0</span></p>
+                <p class="text-red-500 text-sm text-center">A minimum of 10 referrals are required for withdrawal.</p>
+            </div>
+        </div>
+
+        <!-- Withdrawal Page -->
+        <div id="withdrawal-page" class="page hidden">
+            <h1 class="text-3xl font-bold text-center mb-6">Withdrawal</h1>
+            <div class="space-y-4">
+                <div class="bg-yellow-100 text-yellow-800 text-sm p-3 rounded-lg">
+                    <p>To withdraw, you must have a balance of at least **1000 BDT** and **10 referrals.**</p>
+                </div>
+                <div>
+                    <label for="withdrawal-method" class="block text-sm font-medium text-gray-700 mb-1">Payment Method</label>
+                    <select id="withdrawal-method" class="w-full p-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500">
+                        <option value="">Select</option>
+                        <option value="bkash">Bkash</option>
+                        <option value="nagad">Nagad</option>
+                        <option value="binance">Binance</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="withdrawal-account" class="block text-sm font-medium text-gray-700 mb-1">Account Number / Binance ID</label>
+                    <input type="text" id="withdrawal-account" class="w-full p-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500" placeholder="Enter number or ID">
+                </div>
+                <button id="submit-withdrawal-btn" class="w-full bg-green-600 text-white font-bold py-3 rounded-full shadow-lg transition-transform transform hover:scale-105">
+                    Submit Withdrawal
+                </button>
+
+                <!-- New Withdrawal History Section -->
+                <div class="mt-8 pt-4 border-t border-gray-200 w-full">
+                    <h3 class="text-xl font-semibold text-center mb-4">Withdrawal History</h3>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full bg-white rounded-lg shadow-sm">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="py-2 px-4 text-center text-sm font-medium text-gray-500">Amount</th>
+                                    <th class="py-2 px-4 text-center text-sm font-medium text-gray-500">Method</th>
+                                    <th class="py-2 px-4 text-center text-sm font-medium text-gray-500">Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="history-table-body" class="divide-y divide-gray-200">
+                                <!-- History items will be rendered here by JS -->
+                            </tbody>
+                        </table>
+                        <p id="no-history" class="text-center text-gray-500 py-4 hidden">No history found.</p>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+
+    </div>
+    
+    <!-- Navigation Bar -->
+    <div class="fixed bottom-0 left-0 w-full bg-white border-t border-gray-200 shadow-xl z-50">
+        <div class="flex justify-around items-center h-16 text-gray-500 font-medium">
+            <button id="home-btn" class="flex flex-col items-center justify-center p-2 rounded-lg hover:bg-gray-100 active:text-blue-600">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1h3a1 1 0 001-1V10m-10 8h12"></path>
+                </svg>
+                <span class="text-xs mt-1">Home</span>
+            </button>
+            <button id="earning-btn" class="flex flex-col items-center justify-center p-2 rounded-lg hover:bg-gray-100 active:text-blue-600">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.104 0-2 .896-2 2s.896 2 2 2 2-.896 2-2-.896-2-2-2zM19 12h2M3 12h2M12 21v-2M12 3V5M6.343 17.657l-1.414 1.414M19.071 4.929l-1.414 1.414M17.657 17.657l1.414 1.414M4.929 19.071l1.414-1.414"></path>
+                </svg>
+                <span class="text-xs mt-1">Earning</span>
+            </button>
+            <button id="refer-btn" class="flex flex-col items-center justify-center p-2 rounded-lg hover:bg-gray-100 active:text-blue-600">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
+                </svg>
+                <span class="text-xs mt-1">Refer</span>
+            </button>
+            <button id="withdrawal-btn" class="flex flex-col items-center justify-center p-2 rounded-lg hover:bg-gray-100 active:text-blue-600">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-2m-4-2l4-4m0 0l-4-4m4 4H10"></path>
+                </svg>
+                <span class="text-xs mt-1">Withdrawal</span>
+            </button>
+        </div>
+    </div>
+    
+</div>
+
+<!-- Modal -->
+<div id="modal" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[999] hidden">
+    <div class="bg-white rounded-lg p-6 max-w-sm mx-4 text-center">
+        <h3 id="modal-title" class="text-xl font-bold mb-4"></h3>
+        <p id="modal-message" class="text-gray-700 mb-6"></p>
+        <button id="close-modal" class="bg-blue-600 text-white font-bold py-2 px-6 rounded-full hover:bg-blue-700">
+            OK
+        </button>
+    </div>
+</div>
+
+</body>
+</html>
